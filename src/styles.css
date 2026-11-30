@@ -58,6 +58,8 @@ input {
 }
 .hint { color: #6b7694; font-size: 11px; margin: 6px 0 0; line-height: 1.5; }
 .stat { color: #aebadb; font-size: 12px; margin: 6px 0 0; }
+.stat.ok { color: #7ce38b; }
+.stat.err { color: #ff8f8f; word-break: break-all; }
 
 ul.projects { list-style: none; margin: 8px 0 0; padding: 0; }
 ul.projects li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }

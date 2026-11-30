@@ -210,6 +210,52 @@ export function extrudeFaces(mesh: Mesh, input: ExtrudeInput): OpResult {
   return { ok: true, mesh: cand, log, newSelection: { vertices: [], faces: [...sel] } };
 }
 
+// ---------- 删除面（形成新边界） ----------
+
+/**
+ * 删除选中面：移除面环后清理不再被任何面引用的孤立顶点；
+ * 剩余面保持原绕序，原来被删除面覆盖的边成为新的边界边（开放流形允许）。
+ * 若删除会在某顶点处留下仅靠点接触的多个扇区（非流形），整网校验拒绝，
+ * 保持旧模型不变。不允许删成空模型（一个面都不剩）。
+ */
+export function deleteFaces(mesh: Mesh, faceIds: number[]): OpResult {
+  if (faceIds.length === 0) {
+    return { ok: false, issues: [{ code: 'LOOP_TOO_SHORT', message: '删除选区为空：请先选择至少一个面' }] };
+  }
+  const del = new Set<number>();
+  for (const fid of faceIds) {
+    if (!mesh.faces.has(fid)) {
+      return { ok: false, issues: [{ code: 'DANGLING_VERTEX_REF', faceId: fid, message: `面 ${fid} 不存在` }] };
+    }
+    del.add(fid);
+  }
+  if (del.size >= mesh.faces.size) {
+    return { ok: false, issues: [{ code: 'LOOP_TOO_SHORT', message: `不能删除全部 ${mesh.faces.size} 个面（模型不能为空）` }] };
+  }
+
+  const before = adjacencyStats(buildEdgeMap(mesh));
+  const cand = cloneMesh(mesh);
+  for (const fid of del) cand.faces.delete(fid);
+
+  // 清理不再被任何面引用的孤立顶点
+  const used = new Set<number>();
+  for (const f of cand.faces.values()) for (const vid of f.loop) used.add(vid);
+  let pruned = 0;
+  for (const vid of [...cand.vertices.keys()]) {
+    if (!used.has(vid)) { cand.vertices.delete(vid); pruned++; }
+  }
+
+  const after = adjacencyStats(buildEdgeMap(cand));
+  const issues = validateMesh(cand);
+  const log = mkLog(
+    cand,
+    `删除 ${del.size} 面：边界边 ${before.boundaryEdgeCount} → ${after.boundaryEdgeCount}` +
+      `（新增 ${after.boundaryEdgeCount - before.boundaryEdgeCount} 条）；清理孤立顶点 ${pruned} 个`,
+  );
+  if (issues.length > 0) return { ok: false, issues, log };
+  return { ok: true, mesh: cand, log, newSelection: { vertices: [], faces: [] } };
+}
+
 // ---------- 导入 / 模板替换整体网格时的统一校验入口 ----------
 
 export function commitIfValid(cand: Mesh, detail: string): OpResult {

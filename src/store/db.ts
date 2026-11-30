@@ -1,8 +1,9 @@
 /**
- * IndexedDB 工程持久化：保存/加载/删除命名工程（网格快照 + 选择）。
+ * IndexedDB 工程持久化：保存/加载/删除命名工程
+ * （控制笼网格快照 + 选择 + 细分层数与锐边，供继续非破坏式细分编辑）。
  */
 import { Mesh, deserializeMesh, serializeMesh } from '../mesh/types';
-import { Selection } from '../mesh/history';
+import { Selection, SubdivSnap } from '../mesh/history';
 
 export interface ProjectRecord {
   id?: number;
@@ -10,6 +11,8 @@ export interface ProjectRecord {
   updatedAt: number;
   mesh: ReturnType<typeof serializeMesh>;
   selection: Selection;
+  /** 细分状态（层数 + 锐边）；旧记录可能没有，加载时按「关闭预览」处理。 */
+  subdiv?: SubdivSnap;
 }
 
 const DB_NAME = 'mesh-workbench';
@@ -57,6 +60,14 @@ export async function deleteProject(id: number): Promise<void> {
   });
 }
 
-export function recordToMesh(rec: ProjectRecord): { mesh: Mesh; selection: Selection } {
-  return { mesh: deserializeMesh(rec.mesh), selection: { vertices: [...rec.selection.vertices], faces: [...rec.selection.faces] } };
+export function recordToMesh(rec: ProjectRecord): { mesh: Mesh; selection: Selection; subdiv?: SubdivSnap } {
+  return {
+    mesh: deserializeMesh(rec.mesh),
+    selection: {
+      vertices: [...rec.selection.vertices],
+      faces: [...rec.selection.faces],
+      edges: rec.selection.edges ? [...rec.selection.edges] : undefined,
+    },
+    subdiv: rec.subdiv ? { level: rec.subdiv.level, sharp: [...rec.subdiv.sharp] } : undefined,
+  };
 }

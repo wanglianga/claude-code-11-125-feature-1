@@ -1,30 +1,46 @@
 /**
- * WebGL 视口（three.js）：旋转/缩放/平移视角，点选顶点或面。
- * 每次 mesh/selection 变化时从内核数据重建显示对象；
- * 邻接边线从面环重建，边界边（只接一个面）以青色高亮。
+ * WebGL 视口（three.js）：旋转/缩放/平移视角，点选顶点、边或面。
+ *
+ * 细分预览开启时：
+ *  - 预览表面（最终三角网格）用逐角平滑法线渲染，法线只影响明暗；
+ *  - 控制笼以「线框 + 顶点点云」叠加显示，面片透明但可拾取；
+ *  - 选择/拾取始终落在控制笼（顶点/边/面），不会误选临时细分顶点。
+ * 锐边橙色、边界边青色、选中边黄色；选中面橙色高亮。
  */
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { Mesh } from '../mesh/types';
+import { Mesh, Vec3 } from '../mesh/types';
 import { Selection } from '../mesh/history';
-import { buildEdgeMap } from '../mesh/validate';
+import { buildEdgeMap, edgeKey } from '../mesh/validate';
 
-export type PickMode = 'vertex' | 'face';
+export type PickMode = 'vertex' | 'edge' | 'face';
+
+export interface PreviewData {
+  trimesh: Mesh;
+  normals: Map<number, Vec3[]>;
+}
 
 interface ViewportProps {
   mesh: Mesh;
   selection: Selection;
   mode: PickMode;
+  /** 控制笼上已标记的锐边（edgeKey 集合）。 */
+  sharpEdges: Set<string>;
+  /** 细分预览（最终三角网格 + 逐角法线）；null 表示关闭。 */
+  preview: PreviewData | null;
   fitSignal: number;
-  onPick: (kind: PickMode, id: number, additive: boolean) => void;
+  onPick: (kind: PickMode, id: number | string, additive: boolean) => void;
   onClearSelection: () => void;
 }
 
 const COL_FACE = new THREE.Color('#7d88a3');
 const COL_FACE_SEL = new THREE.Color('#f59e0b');
+const COL_PREVIEW = new THREE.Color('#4f9e8f');
 const COL_EDGE = new THREE.Color('#2b3245');
 const COL_EDGE_BOUNDARY = new THREE.Color('#22d3ee');
+const COL_EDGE_SHARP = new THREE.Color('#ff5a3c');
+const COL_EDGE_SEL = new THREE.Color('#ffe066');
 const COL_VTX = new THREE.Color('#e8ecf5');
 const COL_VTX_SEL = new THREE.Color('#ffb020');
 
@@ -44,14 +60,16 @@ function triangulate(loop: THREE.Vector3[]): number[] {
   return THREE.ShapeUtils.triangulateShape(pts2, []).flat();
 }
 
-export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSelection }: ViewportProps) {
+export function Viewport({ mesh, selection, mode, sharpEdges, preview, fitSignal, onPick, onClearSelection }: ViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const faceGroupRef = useRef<THREE.Group | null>(null);
   const pointsRef = useRef<THREE.Points | null>(null);
+  const linesRef = useRef<THREE.LineSegments | null>(null);
   const vidListRef = useRef<number[]>([]);
+  const edgeKeysRef = useRef<string[]>([]);
   const raycasterRef = useRef(new THREE.Raycaster());
   const meshRef = useRef(mesh);
   meshRef.current = mesh;
@@ -134,6 +152,7 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
       const ray = raycasterRef.current;
       ray.setFromCamera(ndc, camera);
       ray.params.Points = { threshold: 0.045 };
+      ray.params.Line = { threshold: 0.05 };
       const additive = e.shiftKey || e.ctrlKey || e.metaKey;
       if (modeRef.current === 'vertex') {
         const pts = pointsRef.current;
@@ -142,6 +161,16 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
           if (hits.length > 0 && hits[0].index !== undefined) {
             const vid = vidListRef.current[hits[0].index];
             if (vid !== undefined) { onPickRef.current('vertex', vid, additive); return; }
+          }
+        }
+        onClearRef.current();
+      } else if (modeRef.current === 'edge') {
+        const lines = linesRef.current;
+        if (lines) {
+          const hits = ray.intersectObject(lines);
+          if (hits.length > 0 && hits[0].index !== undefined) {
+            const key = edgeKeysRef.current[Math.floor(hits[0].index / 2)];
+            if (key !== undefined) { onPickRef.current('edge', key, additive); return; }
           }
         }
         onClearRef.current();
@@ -188,27 +217,72 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     controls.update();
   }, [fitSignal]);
 
-  // 网格/选择变化时重建显示对象
+  // 网格/选择/锐边/预览变化时重建显示对象
   useEffect(() => {
     const scene = sceneRef.current;
     const faceGroup = faceGroupRef.current;
     if (!scene || !faceGroup) return;
 
     // 清理旧对象
+    faceGroup.traverse((o) => {
+      const fm = o as THREE.Mesh;
+      if (fm.geometry) fm.geometry.dispose();
+      const mat = fm.material as THREE.Material | undefined;
+      if (mat) mat.dispose();
+    });
     faceGroup.clear();
-    if (pointsRef.current) {
-      scene.remove(pointsRef.current);
-      pointsRef.current.geometry.dispose();
-      (pointsRef.current.material as THREE.Material).dispose();
-      pointsRef.current = null;
+    for (const name of ['subdivPreview', 'edges', 'points']) {
+      const old = scene.getObjectByName(name);
+      if (old) {
+        scene.remove(old);
+        old.traverse((o) => {
+          const anyO = o as THREE.Mesh;
+          if (anyO.geometry) anyO.geometry.dispose();
+          const mat = (anyO as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+          if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+          else if (mat) mat.dispose();
+        });
+      }
     }
-    const oldEdges = scene.getObjectByName('edges');
-    if (oldEdges) scene.remove(oldEdges);
+    pointsRef.current = null;
+    linesRef.current = null;
 
     const selF = new Set(selection.faces);
     const selV = new Set(selection.vertices);
+    const selE = new Set(selection.edges ?? []);
 
-    // 面（每个面一个 Mesh，userData.faceId 供拾取）
+    // 细分预览表面：最终三角网格 + 逐角平滑法线（只影响明暗）；不参与拾取
+    if (preview) {
+      const positions: number[] = [];
+      const normals: number[] = [];
+      for (const f of preview.trimesh.faces.values()) {
+        const ns = preview.normals.get(f.id);
+        for (let i = 0; i < f.loop.length; i++) {
+          const v = preview.trimesh.vertices.get(f.loop[i])!;
+          positions.push(v.p[0], v.p[1], v.p[2]);
+          const n = ns?.[i] ?? ([0, 1, 0] as Vec3);
+          normals.push(n[0], n[1], n[2]);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+      const m = new THREE.Mesh(
+        g,
+        new THREE.MeshStandardMaterial({
+          color: COL_PREVIEW,
+          side: THREE.DoubleSide,
+          flatShading: false,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+          polygonOffsetUnits: 1,
+        }),
+      );
+      m.name = 'subdivPreview';
+      scene.add(m);
+    }
+
+    // 控制笼面片：预览开启时透明（仍可拾取），选中面半透明高亮；预览关闭时实心
     for (const f of mesh.faces.values()) {
       const pts = f.loop.map((id) => {
         const v = mesh.vertices.get(id)!;
@@ -218,41 +292,62 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
       geo.setIndex(tris);
       geo.computeVertexNormals();
-      const mat = new THREE.MeshStandardMaterial({
-        color: selF.has(f.id) ? COL_FACE_SEL : COL_FACE,
-        flatShading: true,
-        side: THREE.DoubleSide,
-        polygonOffset: true,
-        polygonOffsetFactor: 1,
-        polygonOffsetUnits: 1,
-      });
+      const selected = selF.has(f.id);
+      const mat = preview
+        ? new THREE.MeshStandardMaterial({
+            color: COL_FACE_SEL,
+            transparent: true,
+            opacity: selected ? 0.4 : 0,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshStandardMaterial({
+            color: selected ? COL_FACE_SEL : COL_FACE,
+            flatShading: true,
+            side: THREE.DoubleSide,
+            polygonOffset: true,
+            polygonOffsetFactor: 1,
+            polygonOffsetUnits: 1,
+          });
       const fm = new THREE.Mesh(geo, mat);
       fm.userData.faceId = f.id;
       faceGroup.add(fm);
     }
 
-    // 边线：普通边深色，边界边青色
+    // 控制笼边线（单个 LineSegments + 顶点色）：选中黄 / 锐边橙 / 边界青 / 普通深灰
     const edgeMap = buildEdgeMap(mesh);
     const pos: number[] = [];
-    const posB: number[] = [];
+    const col: number[] = [];
+    const keys: string[] = [];
     for (const e of edgeMap.values()) {
+      const key = edgeKey(e.a, e.b);
       const a = mesh.vertices.get(e.a)!.p;
       const b = mesh.vertices.get(e.b)!.p;
-      (e.uses.length === 1 ? posB : pos).push(...a, ...b);
+      pos.push(...a, ...b);
+      const c = selE.has(key)
+        ? COL_EDGE_SEL
+        : sharpEdges.has(key)
+          ? COL_EDGE_SHARP
+          : e.uses.length === 1
+            ? COL_EDGE_BOUNDARY
+            : COL_EDGE;
+      col.push(c.r, c.g, c.b, c.r, c.g, c.b);
+      keys.push(key);
     }
-    const edgesGroup = new THREE.Group();
-    edgesGroup.name = 'edges';
-    const mkLines = (arr: number[], color: THREE.Color, lw: number) => {
-      if (arr.length === 0) return;
+    edgeKeysRef.current = keys;
+    if (pos.length > 0) {
       const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-      edgesGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, linewidth: lw })));
-    };
-    mkLines(pos, COL_EDGE, 1);
-    mkLines(posB, COL_EDGE_BOUNDARY, 2);
-    scene.add(edgesGroup);
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+      const lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true }));
+      lines.name = 'edges';
+      scene.add(lines);
+      linesRef.current = lines;
+    } else {
+      edgeKeysRef.current = [];
+    }
 
-    // 顶点云
+    // 控制笼顶点云（拾取目标始终是控制笼顶点，不是临时细分顶点）
     const vids = [...mesh.vertices.keys()];
     vidListRef.current = vids;
     const vpos = new Float32Array(vids.length * 3);
@@ -268,9 +363,10 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     vgeo.setAttribute('color', new THREE.BufferAttribute(vcol, 3));
     const vmat = new THREE.PointsMaterial({ size: 7, sizeAttenuation: false, vertexColors: true });
     const points = new THREE.Points(vgeo, vmat);
+    points.name = 'points';
     scene.add(points);
     pointsRef.current = points;
-  }, [mesh, selection]);
+  }, [mesh, selection, sharpEdges, preview]);
 
   return <div ref={mountRef} className="viewport" data-mode={mode} />;
 }
